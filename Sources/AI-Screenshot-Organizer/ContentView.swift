@@ -44,6 +44,8 @@ struct ContentView: View {
         .frame(width: 450, height: 400)
     }
 
+    // --- HELPER FUNCTIONS ---
+
     func selectFolder() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
@@ -60,58 +62,68 @@ struct ContentView: View {
         isProcessing = true
         let apiKey = APIConfig.geminiKey
         
-        // Using the 1.5-flash model for fast image reasoning
+        // Use gemini-1.5-flash for the fastest image classification
         let model = GenerativeModel(name: "gemini-1.5-flash", apiKey: apiKey)
         
         let fileManager = FileManager.default
         guard let destBaseURL = selectedFolder,
               let desktopURL = fileManager.urls(for: .desktopDirectory, in: .userDomainMask).first else {
-            statusMessage = "Error: Missing destination or desktop access."
+            statusMessage = "Error: Access denied."
             isProcessing = false
             return
         }
         
         do {
             let files = try fileManager.contentsOfDirectory(at: desktopURL, includingPropertiesForKeys: nil)
+            
+            // Filter only for screenshots
+            let screenshots = files.filter { $0.lastPathComponent.lowercased().contains("screenshot") }
             var count = 0
             
-            for file in files where file.lastPathComponent.lowercased().contains("screenshot") {
-                statusMessage = "AI Analyzing: \(file.lastPathComponent)..."
+            for file in screenshots {
+                statusMessage = "AI Analyzing (\(count + 1)/\(screenshots.count)): \(file.lastPathComponent)..."
                 
-                // Load the image data
                 if let image = NSImage(contentsOf: file),
                    let jpegData = image.jpegData {
                     
-                    // Prompt Gemini to give us a single folder name
-                    let prompt = "Look at this screenshot. Give me exactly one word that describes its category for a folder name (e.g. Work, Finance, Social, Travel, Shopping). Reply with ONLY the word."
+                    let prompt = "Look at this screenshot. Categorize it into exactly one folder name (e.g. Work, Finance, Social, Travel, Shopping). Reply with ONLY the word."
                     
-                    let response = try await model.generateContent(jpegData, prompt)
-                    let category = response.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Other"
+                    // --- THE FIX: MULTIMODAL INPUT ---
+                    // We explicitly wrap the text and image into an array of Parts
+                    let response = try await model.generateContent([
+                        ModelContent.Part.text(prompt),
+                        ModelContent.Part.data(mimetype: "image/jpeg", jpegData)
+                    ])
                     
-                    // Create the category folder
+                    let category = response.text?.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines) ?? "Other"
+                    
+                    // Create the Folder
                     let targetFolder = destBaseURL.appendingPathComponent(category)
                     try fileManager.createDirectory(at: targetFolder, withIntermediateDirectories: true)
                     
-                    // Copy the file
+                    // Copy File (Safely)
                     let destinationURL = targetFolder.appendingPathComponent(file.lastPathComponent)
                     if !fileManager.fileExists(atPath: destinationURL.path) {
                         try fileManager.copyItem(at: file, to: destinationURL)
                         count += 1
                     }
                     
-                    // Free tier limit: wait 4 seconds per image to avoid 429 Too Many Requests
-                    try await Task.sleep(nanoseconds: 4_000_000_000)
+                    // --- RATE LIMITING ---
+                    // Free tier = 15 requests per minute. We wait 4.1 seconds to be safe.
+                    try await Task.sleep(nanoseconds: 4_100_000_000)
                 }
             }
-            statusMessage = "Complete! AI successfully organized \(count) screenshots."
+            statusMessage = "Complete! AI organized \(count) screenshots."
         } catch {
-            statusMessage = "Error: \(error.localizedDescription)"
+            statusMessage = "AI Error: \(error.localizedDescription)"
+            print("Debug Info: \(error)")
         }
         isProcessing = false
     }
 }
 
-// Helper to convert NSImage to data for Gemini
+// --- EXTENSIONS ---
+
 extension NSImage {
     var jpegData: Data? {
         guard let tiff = tiffRepresentation,
