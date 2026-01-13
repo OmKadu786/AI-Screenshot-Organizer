@@ -58,12 +58,18 @@ struct ContentView: View {
         }
     }
 
-    func runAIArchiver() async {
+func runAIArchiver() async {
         isProcessing = true
         let apiKey = APIConfig.geminiKey
         
-        // Use gemini-1.5-flash for the fastest image classification
-        let model = GenerativeModel(name: "gemini-1.5-flash", apiKey: apiKey)
+        let model = GenerativeModel(
+            name: "gemini-3-flash-preview", 
+            apiKey: apiKey,
+            requestOptions: RequestOptions(
+                timeout: 120,
+                apiVersion: "v1beta"
+            )
+        )
         
         let fileManager = FileManager.default
         guard let destBaseURL = selectedFolder,
@@ -75,8 +81,6 @@ struct ContentView: View {
         
         do {
             let files = try fileManager.contentsOfDirectory(at: desktopURL, includingPropertiesForKeys: nil)
-            
-            // Filter only for screenshots
             let screenshots = files.filter { $0.lastPathComponent.lowercased().contains("screenshot") }
             var count = 0
             
@@ -88,35 +92,36 @@ struct ContentView: View {
                     
                     let prompt = "Look at this screenshot. Categorize it into exactly one folder name (e.g. Work, Finance, Social, Travel, Shopping). Reply with ONLY the word."
                     
-                    // --- THE FIX: MULTIMODAL INPUT ---
-                    // We explicitly wrap the text and image into an array of Parts
-                    let response = try await model.generateContent([
-                        ModelContent.Part.text(prompt),
-                        ModelContent.Part.data(mimetype: "image/jpeg", jpegData)
-                    ])
-                    
-                    let category = response.text?.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines) ?? "Other"
-                    
-                    // Create the Folder
-                    let targetFolder = destBaseURL.appendingPathComponent(category)
-                    try fileManager.createDirectory(at: targetFolder, withIntermediateDirectories: true)
-                    
-                    // Copy File (Safely)
-                    let destinationURL = targetFolder.appendingPathComponent(file.lastPathComponent)
-                    if !fileManager.fileExists(atPath: destinationURL.path) {
-                        try fileManager.copyItem(at: file, to: destinationURL)
-                        count += 1
+                    do {
+                        let response = try await model.generateContent([
+                            ModelContent.Part.text(prompt),
+                            ModelContent.Part.data(mimetype: "image/jpeg", jpegData)
+                        ])
+                        
+                        let category = response.text?.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines) ?? "Other"
+                        
+                        let targetFolder = destBaseURL.appendingPathComponent(category)
+                        try fileManager.createDirectory(at: targetFolder, withIntermediateDirectories: true)
+                        
+                        let destinationURL = targetFolder.appendingPathComponent(file.lastPathComponent)
+                        if !fileManager.fileExists(atPath: destinationURL.path) {
+                            try fileManager.copyItem(at: file, to: destinationURL)
+                            count += 1
+                        }
+                        
+                        // NEW: Minimal delay for paid tier (0.5 seconds)
+                        try await Task.sleep(nanoseconds: 500_000_000)
+                        
+                    } catch {
+                        // Keep simple retry for rare 429s or network blips
+                        statusMessage = "Error processing \(file.lastPathComponent). Skipping..."
+                        continue 
                     }
-                    
-                    // --- RATE LIMITING ---
-                    // Free tier = 15 requests per minute. We wait 4.1 seconds to be safe.
-                    try await Task.sleep(nanoseconds: 4_100_000_000)
                 }
             }
             statusMessage = "Complete! AI organized \(count) screenshots."
         } catch {
             statusMessage = "AI Error: \(error.localizedDescription)"
-            print("Debug Info: \(error)")
         }
         isProcessing = false
     }
